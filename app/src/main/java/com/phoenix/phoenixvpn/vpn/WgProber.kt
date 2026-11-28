@@ -282,13 +282,21 @@ class WgProber {
         }
 
         fun closeAll() {
-            sockets.toList().forEach {
-                try {
-                    it.close()
-                } catch (_: Exception) {
+            // v1.79 hardening (Crashlytics fatal 2026-11-28: NoSuchElementException
+            // in closeAll): cleanup must NEVER crash the app. The per-socket
+            // try/catch below was not enough — the snapshot/clear itself can
+            // throw (concurrent modification, R8-misattributed frame), so the
+            // whole cleanup is guarded.
+            try {
+                sockets.toList().forEach {
+                    try {
+                        it.close()
+                    } catch (_: Exception) {
+                    }
                 }
+                sockets.clear()
+            } catch (_: Exception) {
             }
-            sockets.clear()
         }
     }
 
