@@ -45,6 +45,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.URL
+import javax.net.ssl.HttpsURLConnection
 
 enum class TunnelConnectionState {
     DISCONNECTED,
@@ -99,10 +101,13 @@ class WireGuardManager(private val context: Context) {
     /**
      * v1.64 (P-Tunnel flow): fires when the watchdog confirms the current
      * endpoint is unusable — rx stalled through the grace period, or the
-     * handshake went stale after having landed. The UI layer fails over
-     * with a walk from the successor (never a same-endpoint re-draw:
-     * single-endpoint on/off looping is gone). Never fires while the
-     * user is driving (manual off).
+     * handshake went stale after having landed. v1.79: also fires when
+     * the internet-health probe (generate_204 through the tunnel) fails
+     * twice in a row while the underlying network is up — the rx-stall
+     * watchdog is blind to that state by design (the ping's TCP
+     * responses ARE rx). The UI layer fails over with a walk from the
+     * successor (never a same-endpoint re-draw: single-endpoint on/off
+     * looping is gone). Never fires while the user is driving (manual off).
      */
     private val _endpointDeadEvent = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val endpointDeadEvent: SharedFlow<Unit> = _endpointDeadEvent.asSharedFlow()
@@ -1018,10 +1023,13 @@ class WireGuardManager(private val context: Context) {
      * the last value. Started/stopped with the stats loop, so it only
      * ever runs while connected. Deliberately NOT the probe RTT: the
      * user wants the live session measured, not the probe's number.
+     * v1.79: the internet-health probe (checkInternetHealth) rides this
+     * same 15s cadence, right after each ping measurement.
      */
     private fun startLivePing() {
         stopLivePing()
         livePingJob = scope.launch(Dispatchers.IO) {
+            consecutiveHttpProbeFailures = 0
             delay(LIVE_PING_FIRST_DELAY_MS)
             while (isActive) {
                 measureLivePingMs()?.let { ms ->
@@ -1029,6 +1037,7 @@ class WireGuardManager(private val context: Context) {
                         _vpnState.update { it.copy(livePingMs = ms) }
                     }
                 }
+                checkInternetHealth()
                 delay(LIVE_PING_INTERVAL_MS)
             }
         }
@@ -1069,6 +1078,97 @@ class WireGuardManager(private val context: Context) {
         return null
     }
 
+    /**
+     * Internet-health probe (v1.79): the v1.78 watchdog is blind to the
+     * idle-stall state by design — the ping's TCP responses ARE rx, so
+     * rx never goes flat while the tunnel forwards nothing. An HTTP GET
+     * to connectivitycheck.gstatic.com/generate_204 through the VPN
+     * measures REAL internet: 204 = the endpoint forwards; anything
+     * else (or a timeout) = it does not. 2 consecutive failures
+     * (~30s) fire the dead-endpoint event so the UI layer fails over
+     * — the same event the watchdogs emit. Gated: only while
+     * CONNECTED, only when the underlying network is up+validated (a
+     * dead underlying network is not the endpoint's fault), never
+     * while the user is driving, and capped at 3 failovers per 5 min
+     * so a flapping endpoint can't storm the walk.
+     */
+    private fun checkInternetHealth() {
+        if (_vpnState.value.connectionState != TunnelConnectionState.CONNECTED) {
+            consecutiveHttpProbeFailures = 0
+            return
+        }
+        if (userOverride) return
+        // A dead underlying network is not the endpoint's fault — don't
+        // even count the failure.
+        if (!isUnderlyingNetworkUp()) {
+            consecutiveHttpProbeFailures = 0
+            return
+        }
+        if (isInternetHealthyThroughTunnel()) {
+            consecutiveHttpProbeFailures = 0
+            return
+        }
+        consecutiveHttpProbeFailures++
+        Log.i(TAG, "Internet-health probe failed " +
+            "($consecutiveHttpProbeFailures/$HTTP_PROBE_FAIL_COUNT)")
+        if (consecutiveHttpProbeFailures < HTTP_PROBE_FAIL_COUNT) return
+        consecutiveHttpProbeFailures = 0
+        if (!httpProbeFailoverAllowed()) {
+            Log.i(TAG, "Internet-health probe: failover cap reached " +
+                "($HTTP_PROBE_FAILOVER_MAX per 5 min) — no failover")
+            return
+        }
+        Log.i(TAG, "Internet-health probe: 2 consecutive failures — endpoint dead event")
+        _endpointDeadEvent.tryEmit(Unit)
+    }
+
+    /** One HTTPS GET to generate_204 through the VPN; true only on HTTP 204. */
+    private fun isInternetHealthyThroughTunnel(): Boolean {
+        var conn: HttpsURLConnection? = null
+        return try {
+            val network = vpnNetwork() ?: return false
+            conn = network.openConnection(URL(HTTP_PROBE_URL)) as? HttpsURLConnection
+                ?: return false
+            conn.connectTimeout = HTTP_PROBE_TIMEOUT_MS
+            conn.readTimeout = HTTP_PROBE_TIMEOUT_MS
+            conn.requestMethod = "GET"
+            conn.instanceFollowRedirects = false
+            conn.connect()
+            conn.responseCode == 204
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /** True when the underlying (non-VPN) network reports INTERNET + VALIDATED. */
+    private fun isUnderlyingNetworkUp(): Boolean {
+        val caps = getUnderlyingNetworkCapabilities() ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    /**
+     * Failover cap for the HTTP probe: at most HTTP_PROBE_FAILOVER_MAX
+     * probe failovers per HTTP_PROBE_FAILOVER_WINDOW_MS. Records the
+     * firing when allowed.
+     */
+    private fun httpProbeFailoverAllowed(): Boolean {
+        val now = System.currentTimeMillis()
+        while (httpProbeFailoverAt.isNotEmpty() &&
+            now - httpProbeFailoverAt.first() > HTTP_PROBE_FAILOVER_WINDOW_MS
+        ) {
+            httpProbeFailoverAt.removeFirst()
+        }
+        if (httpProbeFailoverAt.size >= HTTP_PROBE_FAILOVER_MAX) return false
+        httpProbeFailoverAt.addLast(now)
+        return true
+    }
+
     /** Wall-clock stamp of the current flow's UP (set by stats polling). */
     private var tunnelUpWallMs: Long = 0L
 
@@ -1087,6 +1187,11 @@ class WireGuardManager(private val context: Context) {
     // Dead-tunnel detector (v1.69): consecutive empty-stats polls after
     // this session had a live handshake.
     private var deadStatsPolls: Int = 0
+    // Internet-health probe (v1.79): consecutive failed generate_204
+    // checks through the tunnel, and the timestamps of probe-triggered
+    // failovers (cap: 3 per 5 min). Reset on every fresh connect.
+    private var consecutiveHttpProbeFailures: Int = 0
+    private val httpProbeFailoverAt = ArrayDeque<Long>()
 
     private suspend fun watchdogCheck(rx: Long, tx: Long) {
         val now = System.currentTimeMillis()
@@ -1270,8 +1375,12 @@ class WireGuardManager(private val context: Context) {
     }
 
     /**
-     * Internet-LOST path: short ~1s debounce (flap protection), then the
+     * Internet-LOST path: 5s debounce (v1.79: was ~1s — MPT flaps
+     * shorter than 5s stopped the tunnel, field 2026-11-26), then the
      * auto-tunnel rules are applied (they stop the tunnel: no usable net).
+     * A flap that recovers inside the 5s never reaches the rules: the
+     * validated event cancels this pending check (scheduleRulesCheck
+     * cancels the previous job).
      *
      * NOTE: unlike the legacy build, this does NOT clear userOverride here.
      * A manual VPN-off must stick through network events; only an explicit
@@ -1279,7 +1388,7 @@ class WireGuardManager(private val context: Context) {
      */
     private fun onNetworkLost() {
         _networkLostEvent.tryEmit(Unit)
-        scheduleRulesCheck(delayMs = 1000L)
+        scheduleRulesCheck(delayMs = NETWORK_LOST_DEBOUNCE_MS)
     }
 
     /**
@@ -1533,6 +1642,20 @@ class WireGuardManager(private val context: Context) {
         private const val LIVE_PING_INTERVAL_MS = 15_000L
         private const val LIVE_PING_FIRST_DELAY_MS = 500L
         private const val LIVE_PING_TIMEOUT_MS = 1_500
+
+        /** Internet-LOST debounce (v1.79: 1s → 5s, MPT flap protection). */
+        private const val NETWORK_LOST_DEBOUNCE_MS = 5_000L
+        /**
+         * Internet-health probe (v1.79): HTTPS 204 check through the
+         * tunnel, see checkInternetHealth. 2 consecutive failures at
+         * the 15s ping cadence (~30s) declare the endpoint dead;
+         * at most 3 probe failovers per 5 min.
+         */
+        private const val HTTP_PROBE_URL = "https://connectivitycheck.gstatic.com/generate_204"
+        private const val HTTP_PROBE_TIMEOUT_MS = 5_000
+        private const val HTTP_PROBE_FAIL_COUNT = 2
+        private const val HTTP_PROBE_FAILOVER_MAX = 3
+        private const val HTTP_PROBE_FAILOVER_WINDOW_MS = 5 * 60_000L
 
         @Volatile
         private var INSTANCE: WireGuardManager? = null
