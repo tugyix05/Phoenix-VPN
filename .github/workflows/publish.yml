@@ -10,7 +10,8 @@ name: Publish Release
 # Input:
 #   build_run_id — the "Build Release APK" run whose artifact
 #     (phoenix-vpn-release) holds the APK + checksum + release-meta.txt.
-# The release tag + version come from release-meta.txt, so the published
+# The release version comes from release-meta.txt (APP_VERSION); the tag is
+# derived as v + APP_VERSION, so the published
 # APK is byte-identical to the one VirusTotal scanned and the appeal
 # cited. No rebuild happens here, ever.
 
@@ -36,6 +37,7 @@ jobs:
         with:
           name: phoenix-vpn-release
           run-id: ${{ inputs.build_run_id }}
+          repository: spidersyxtem/Phoenix-VPN-Pro
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: release-artifacts
 
@@ -46,12 +48,16 @@ jobs:
             echo "Error: release-meta.txt missing from artifact" >&2
             exit 1
           fi
-          TAG=$(grep '^TAG=' release-artifacts/release-meta.txt | cut -d= -f2-)
           APP_VERSION=$(grep '^APP_VERSION=' release-artifacts/release-meta.txt | cut -d= -f2-)
-          if [ -z "$TAG" ] || [ -z "$APP_VERSION" ]; then
-            echo "Error: incomplete release-meta.txt" >&2
+          if [ -z "$APP_VERSION" ]; then
+            echo "Error: incomplete release-meta.txt (APP_VERSION missing)" >&2
             exit 1
           fi
+          # TAG is derived from APP_VERSION (v + versionName). The TAG field
+          # in release-meta.txt is unreliable: the build dispatch defaults
+          # release_tag to v1.0.0 when it is not specified, so the TAG field
+          # can be v1.0.0 while APP_VERSION is correct. Derive it here.
+          TAG="v$APP_VERSION"
           echo "TAG=$TAG" >> $GITHUB_OUTPUT
           echo "APP_VERSION=$APP_VERSION" >> $GITHUB_OUTPUT
           echo "Publishing $TAG (app $APP_VERSION)"
